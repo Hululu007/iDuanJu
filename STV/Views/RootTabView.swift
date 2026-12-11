@@ -34,6 +34,7 @@ struct RootTabView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject private var musicPlayer = MusicPlayerEngine.shared
+    @ObservedObject private var novelAudio = NovelAudioEngine.shared
     @ObservedObject private var gate = SourceGate.shared
     @ObservedObject private var theme = AppThemeStore.shared
     @State private var tab: Int
@@ -43,6 +44,7 @@ struct RootTabView: View {
     @State private var mountedTabs: Set<Int>
     @State private var paths = [NavigationPath(), NavigationPath(), NavigationPath(), NavigationPath(), NavigationPath(), NavigationPath(), NavigationPath()]
     @State private var atRoot = Array(repeating: true, count: 7)
+    @State private var scrollTopTick = Array(repeating: 0, count: 7)
     @State private var musicDragProgress: CGFloat = 0
     @Namespace private var musicPlayerNS
 
@@ -128,7 +130,7 @@ struct RootTabView: View {
                             // re-inserting LiquidGlassGroup mid-swipe-back, which can leave the bar invisible on iOS 18/26.
                             if !metrics.useRail {
                                 GlassTabBar(selection: $tab, items: navItems) { i in
-                                    if i == tab { paths[i] = NavigationPath() }
+                                    handleTabReselect(i)
                                 }
                                 .opacity(showBottomBar ? 1 : 0)
                                 .offset(y: showBottomBar ? 0 : (reduceMotion ? 0 : 96))
@@ -136,7 +138,13 @@ struct RootTabView: View {
                                 .accessibilityHidden(!showBottomBar)
                                 .animation(DS.motion(DS.select, reduce: reduceMotion), value: showBottomBar)
                             }
-                            if !metrics.useRail && musicPlayer.shouldShowGlobalMiniBar && !playerExpanded {
+                            if !metrics.useRail && novelAudio.shouldShowGlobalMiniBar && !playerExpanded {
+                                NovelAudioMiniPlayerBar()
+                                    .padding(.horizontal, 14)
+                                    .padding(.bottom, showBottomBar ? 64 : 10)
+                                    .transition(DS.transition(.move(edge: .bottom).combined(with: .opacity), reduce: reduceMotion))
+                                    .animation(DS.motion(DS.select, reduce: reduceMotion), value: showBottomBar)
+                            } else if !metrics.useRail && musicPlayer.shouldShowGlobalMiniBar && !playerExpanded {
                                 MusicMiniPlayerBar(playerNS: musicPlayerNS)
                                     .padding(.horizontal, 14)
                                     .padding(.bottom, showBottomBar ? 64 : 10)
@@ -145,9 +153,16 @@ struct RootTabView: View {
                             }
                         }
                         .animation(DS.motion(DS.select, reduce: reduceMotion), value: musicPlayer.shouldShowGlobalMiniBar)
+                        .animation(DS.motion(DS.select, reduce: reduceMotion), value: novelAudio.shouldShowGlobalMiniBar)
                     }
                     .overlay(alignment: .bottomTrailing) {
-                        if metrics.useRail && musicPlayer.shouldShowGlobalMiniBar && !playerExpanded {
+                        if metrics.useRail && novelAudio.shouldShowGlobalMiniBar && !playerExpanded {
+                            NovelAudioMiniPlayerBar()
+                                .frame(maxWidth: 360)
+                                .padding(.trailing, 20)
+                                .padding(.bottom, 16)
+                                .transition(DS.transition(.move(edge: .bottom).combined(with: .opacity), reduce: reduceMotion))
+                        } else if metrics.useRail && musicPlayer.shouldShowGlobalMiniBar && !playerExpanded {
                             MusicMiniPlayerBar(playerNS: musicPlayerNS)
                                 .frame(maxWidth: 360)
                                 .padding(.trailing, 20)
@@ -180,7 +195,7 @@ struct RootTabView: View {
                     }
                     if metrics.useRail {
                         GlassNavigationRail(selection: $tab, items: navItems, searchTag: Self.searchTabId) { i in
-                            if i == tab { paths[i] = NavigationPath() }
+                            handleTabReselect(i)
                         }
                         .opacity(showRail ? 1 : 0)
                         .offset(x: showRail ? 0 : (reduceMotion ? 0 : -88))
@@ -226,6 +241,40 @@ struct RootTabView: View {
         }
         // Cold start: restore a saved TDLib login (no network login, nothing is sent).
         .task { await TDLibService.shared.bootstrap() }
+        .fullScreenCover(isPresented: $novelAudio.showFullPlayer) {
+            if let session = novelAudio.session {
+                switch session {
+                case let .plugin(pluginID, book, chapters, shelfBook):
+                    PluginNovelAudioView(
+                        pluginID: pluginID,
+                        book: book,
+                        chapters: chapters,
+                        startIndex: novelAudio.chapterIndex,
+                        shelfBook: shelfBook,
+                        startPositionSec: novelAudio.elapsed
+                    )
+                case let .legado(source, book, chapters, shelfBook):
+                    NovelMediaPlayer(
+                        source: source,
+                        chapters: chapters,
+                        startIndex: novelAudio.chapterIndex,
+                        book: book,
+                        shelfBook: shelfBook,
+                        startPositionSec: novelAudio.elapsed
+                    )
+                }
+            }
+        }
+    }
+
+    /// Re-selecting the active tab pops back to root first; when already at root, smoothly scrolls to top (#122).
+    private func handleTabReselect(_ idx: Int) {
+        guard idx == tab, paths.indices.contains(idx) else { return }
+        if !paths[idx].isEmpty || !atRoot[idx] {
+            paths[idx] = NavigationPath()
+        } else {
+            scrollTopTick[idx] += 1
+        }
     }
 
     @ViewBuilder
@@ -238,6 +287,7 @@ struct RootTabView: View {
                 isActive: active,
                 reserveBottomBar: reserveBottomBar,
                 leadingRail: leadingRail,
+                scrollTopTick: scrollTopTick[idx],
                 onAtRootChange: { isAtRoot in
                     if atRoot[idx] != isAtRoot { atRoot[idx] = isAtRoot }
                 },
@@ -274,6 +324,7 @@ private struct Stack<V: View>: View {
     var isActive: Bool = true
     var reserveBottomBar: Bool = true
     var leadingRail: CGFloat = 0
+    var scrollTopTick: Int = 0
     var onAtRootChange: (Bool) -> Void = { _ in }
     @ViewBuilder var content: V
     @Namespace private var ns
@@ -289,6 +340,7 @@ private struct Stack<V: View>: View {
                     NavRootLifecycleObserver(
                         isActive: isActive,
                         pathIsEmpty: path.isEmpty,
+                        scrollTopTick: scrollTopTick,
                         onAtRootChange: onAtRootChange,
                         onHealStalePath: {
                             if !path.isEmpty { path = NavigationPath() }
@@ -308,12 +360,14 @@ private struct Stack<V: View>: View {
 private struct NavRootLifecycleObserver: UIViewControllerRepresentable {
     let isActive: Bool
     let pathIsEmpty: Bool
+    let scrollTopTick: Int
     let onAtRootChange: (Bool) -> Void
     let onHealStalePath: () -> Void
 
     func makeUIViewController(context: Context) -> ObserverVC {
         let vc = ObserverVC()
         vc.pathIsEmpty = pathIsEmpty
+        vc.lastScrollTopTick = scrollTopTick
         vc.onAtRootChange = onAtRootChange
         vc.onHealStalePath = onHealStalePath
         return vc
@@ -321,8 +375,10 @@ private struct NavRootLifecycleObserver: UIViewControllerRepresentable {
 
     func updateUIViewController(_ vc: ObserverVC, context: Context) {
         let becameActive = !vc.wasActive && isActive
+        let shouldScrollTop = isActive && scrollTopTick != vc.lastScrollTopTick
         vc.wasActive = isActive
         vc.pathIsEmpty = pathIsEmpty
+        vc.lastScrollTopTick = scrollTopTick
         vc.onAtRootChange = onAtRootChange
         vc.onHealStalePath = onHealStalePath
         if becameActive || (isActive && !pathIsEmpty) {
@@ -330,14 +386,61 @@ private struct NavRootLifecycleObserver: UIViewControllerRepresentable {
                 vc?.syncDepth(allowHeal: becameActive)
             }
         }
+        if shouldScrollTop {
+            DispatchQueue.main.async { [weak vc] in
+                vc?.scrollPrimaryContentToTop()
+            }
+        }
     }
 
     final class ObserverVC: UIViewController {
         var wasActive = false
         var pathIsEmpty = true
+        var lastScrollTopTick = 0
         var onAtRootChange: ((Bool) -> Void)?
         var onHealStalePath: (() -> Void)?
         private var fgObserver: NSObjectProtocol?
+
+        /// Finds the primary visible vertical `UIScrollView` inside the active root tab and scrolls it to top.
+        /// Works uniformly across all root tabs (Home paged sources, Category, Music, Novel, TVBox, Profile, Search)
+        /// without triggering data reloads or interrupting media playback (#122).
+        func scrollPrimaryContentToTop() {
+            guard let rootView = navigationController?.topViewController?.view ?? parent?.view,
+                  let window = rootView.window else { return }
+            let screenBounds = window.bounds
+            var best: (scrollView: UIScrollView, score: CGFloat)?
+
+            func inspect(_ view: UIView) {
+                guard !view.isHidden, view.alpha > 0.01 else { return }
+                if let sv = view as? UIScrollView, sv.isScrollEnabled {
+                    let frameInWin = sv.convert(sv.bounds, to: window)
+                    let visible = frameInWin.intersection(screenBounds)
+                    let topY = -sv.adjustedContentInset.top
+                    let verticallyScrollable = sv.contentSize.height > sv.bounds.height + 1 || sv.contentOffset.y > topY + 1
+                    let notPureHorizontal = !(sv.contentSize.width > sv.bounds.width + 20 && sv.contentSize.height <= sv.bounds.height + 1)
+                    if visible.width >= 120 && visible.height >= 160 && verticallyScrollable && notPureHorizontal {
+                        let area = visible.width * visible.height
+                        // Prefer the deepest/most visible vertical scroll view (e.g. active page inside HomeView's horizontal pager).
+                        let offsetBonus: CGFloat = sv.contentOffset.y > topY + 1 ? 10_000_000 : 0
+                        let score = area + offsetBonus
+                        if best == nil || score >= best!.score {
+                            best = (sv, score)
+                        }
+                    }
+                }
+                for sub in view.subviews {
+                    inspect(sub)
+                }
+            }
+
+            inspect(rootView)
+            if let sv = best?.scrollView {
+                let topY = -sv.adjustedContentInset.top
+                if sv.contentOffset.y > topY + 1 {
+                    sv.setContentOffset(CGPoint(x: sv.contentOffset.x, y: topY), animated: true)
+                }
+            }
+        }
 
         override func viewDidLoad() {
             super.viewDidLoad()
